@@ -55,5 +55,54 @@ dosyalarından uyarlanmıştır. O proje **MIT** lisanslıdır (© 2020 Raomin);
 - Web arayüzü ve RTSP yayını parolasızdır; yalnızca güvenilir ağda kullanın.
 - Daikin alan haritası başka bir model ailesininkinden uyarlanmıştır; kendi cihazınızda alan alan doğrulayın.
 
+## Örnek kullanım: güvenlik özellikleri (genel örnekler)
+
+> Bu bölüm **yalnızca genel örneklerdir**; bu deponun yazılımına dahil değildir. Varlık adları ve pin numaraları uydurmadır,
+> kendi kartınıza göre değiştirin. Güvenlikle ilgili cihazları internete açmayın ve kimlik bilgilerini `secrets.yaml` içinde tutun.
+
+### Kapı / pencere kontağı (ESPHome)
+```yaml
+binary_sensor:
+  - platform: gpio
+    name: "Ornek Kapi Kontak"
+    pin: { number: GPIO15, mode: INPUT_PULLUP, inverted: true }
+    device_class: door
+    filters:
+      - delayed_on_off: 50ms
+```
+
+### Hareket algılayıcı (PIR) ve alarm çıkışı
+```yaml
+binary_sensor:
+  - platform: gpio
+    name: "Ornek Hareket"
+    pin: GPIO16
+    device_class: motion
+
+switch:
+  - platform: gpio
+    name: "Ornek Siren"
+    pin: GPIO17
+    restore_mode: ALWAYS_OFF
+```
+
+### Kilit / kapı rölesi (kısa darbe)
+```yaml
+switch:
+  - platform: gpio
+    name: "Ornek Kapi Role"
+    pin: GPIO18
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - delay: 500ms
+      - switch.turn_off: ornek_kapi_role
+    id: ornek_kapi_role
+```
+
+### Kamera ve evde var/yok
+- Kamera için ESP32-CAM ya da ağ kamerası kullanılabilir; örnek bir `camera.ornek_kamera` tanımı için
+  [`ev-otomasyon-home-assistant`](https://github.com/metinakyel21-max/ev-otomasyon-home-assistant) README'sine bakın.
+- Evde var/yok bilgisi (`person.ornek_kisi`) Home Assistant tarafında telefon uygulamasıyla çözülür; karta eklenmez.
+
 ## Lisans
 MIT, bkz. `LICENSE` ve `THIRD_PARTY_NOTICES.md`.
