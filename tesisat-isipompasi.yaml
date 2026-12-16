@@ -1,0 +1,657 @@
+# Tesisat sensörü + Daikin ısı pompası okuyucu + Tuya - ESP32-S3 (2026-12-09 sadeleştirme: ADS1115, diyot ve referans kabloları YOK)
+#
+#  Parçalar: ESP32-S3 + 3 adet 10 kΩ direnç + 3 sensör.
+#
+#  Basınç  (kırmızı->5V, siyah->GND, sarı->R1->[GPIO5]->R2->GND)    R1=R2=10k: 4,5 V sinyal -> 2,25 V
+#  Sıcaklık (3V3 -> R3 -> [GPIO6] -> prob -> GND)                    R3=10k
+#  Akış    (kırmızı->3V3, siyah->GND, sarı->GPIO4 doğrudan)
+
+esphome:
+  name: tesisat-sensor
+  friendly_name: Tesisat Sensörü
+  devices:
+    - id: isi_pompasi
+      name: "Isı Pompası"
+      relation: child
+  compile_process_limit: 1   # 3 GB RAM'li PC: derleme tek iş parçacığıyla
+  includes:
+    - pinharita.h
+    - daikin_tablo.h
+    - daikin_core.h
+    - daikin_glue.h
+    - tuyalink.h
+    - daikin_tuya.h
+    - kamera_font.h     # kamera yayını (Pi Zero'nun RTSP yayınının yerine)
+    - kamera_tablo.h
+    - kamera_cizim.h
+    - kamera_yayin.h
+  on_boot:
+    - priority: -100   # Wi-Fi'dan sonra
+      then:
+        - lambda: kamera::baslat();
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  framework:
+    type: esp-idf
+    advanced:
+      # Tuya (TLS MQTT) icin
+      include_builtin_idf_components: [mqtt, tcp_transport, esp-tls]
+      disable_mbedtls_tls: false
+    components:
+      # Kamera yayını: H.264 yazılım kodlayıcı (openh264), 640x480 2 kare/sn
+      - name: espressif/esp_h264
+        ref: "1.5.2"
+
+# Kartta 8 MB octal PSRAM (N16R8): kamera karesi + kodlayıcı (~3,5 MB) burada
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: INFO
+  baud_rate: 0   # seri kayıt KAPALI: 2026-12-15 OLED için GPIO19 (yerel USB D-) I2C SCL oldu, USB_SERIAL_JTAG kayıtları kullanılamaz; UART0 pinleri ısı pompasında
+
+api:
+  encryption:
+    key: !secret api_anahtari
+  reboot_timeout: 0s   # HA bağlı değilken kart yeniden başlamasın (Tuya ve ısı pompası okuması kesilmesin)
+
+ota:
+  - platform: esphome
+    encryption: {}
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_parola
+  reboot_timeout: 0s   # kurulum ağındayken yeniden başlayıp bölmesin
+  # Deco mesh: sabit IP'li ve trafik üretmeyen istemciyi bulamıyor -> güç tasarrufu kapalı + SNTP
+  power_save_mode: none
+  manual_ip:                 # sabit adres: http://192.168.1.26 (2026-12-15: emekli Pi Zero'nun adresi)
+    static_ip: 192.168.1.26
+    gateway: 192.168.1.1
+    subnet: 255.255.255.0
+    dns1: 192.168.1.1
+  ap:
+    ssid: "Tesisat-Sensor-Kurulum"
+    password: !secret yedek_ag_parola
+
+captive_portal:
+
+time:
+  - platform: sntp
+    servers: [pool.ntp.org, time.google.com, time.cloudflare.com]
+    update_interval: 5min
+
+web_server:
+  port: 80
+  version: 3
+  js_url: ""
+  css_url: ""
+  ota: false   # parolasız /update kapalı; güncelleme yalnız şifreli ESPHome OTA ile
+  js_include: web/sade.js   # sade sayfa: yalnız basınç / akış / sıcaklık (3 satır)
+
+# ---------- KORUMA ("yazılım sigortası") ----------
+#  - Kart hiçbir pini sürmez (hepsi giriş) -> kısa devre akımı üretmez.
+#  - Basınç girişi 2,8 V üstüne çıkarsa (bölücü takılı değil: sensör 4,5 V'u doğrudan ESP'ye veriyor) -> uyarı.
+#  - Akış sinyali mantık dışıysa -> uyarı.
+#  - ESP32 çipi 30 sn boyunca 85 °C üstü -> 30 dk DERİN UYKU.
+deep_sleep:
+  id: uyku
+
+globals:
+  - id: sicak_sayac
+    type: int
+    initial_value: '0'
+  - id: asiri_sayac
+    type: int
+    initial_value: '0'
+
+substitutions:
+  tuya_id: !secret tuya_cihaz_id
+  tuya_sir: !secret tuya_cihaz_sir
+
+# Daikin/Rotex ısı pompası: X10A seri hat (9600 8E1). Kartın kenarındaki yan yana G, TX, RX pinleri (TX=GPIO43, RX=GPIO44)
+uart:
+  id: daikin_uart
+  tx_pin: GPIO43
+  rx_pin: GPIO44
+  baud_rate: 9600
+  parity: EVEN
+  data_bits: 8
+  stop_bits: 1
+  rx_buffer_size: 256
+
+interval:
+  # Kamera ekranı verisi (Pi gibi saniyede 2 kez; Reader'a yalnız bu döngüden dokunulur)
+  - interval: 500ms
+    then:
+      - lambda: kamera::guncelle();
+  # Tuya "PI ZERO 2 W" kartı: 10 sn'de bir bağlantı bekçisi + ısı pompası değerleri
+  - interval: 10s
+    then:
+      - lambda: |-
+          tuyalink::bekci("${tuya_id}", "${tuya_sir}");
+          { static uint32_t son = 0; if (millis() - son > 30000) { son = millis(); ESP_LOGI("tuyalink", "saat=%ld tuya_bagli=%d", (long) ::time(nullptr), (int) tuyalink::bagli); } }
+          std::string j; while (tuyalink::bekleyen(j)) {}
+          daikin::tuya_rapor();
+          // Tesisat değerleri (Tuya DP: basinc x100 bar, debi x100 L/dk, sicaklik x10 C, toplam_su x10 L, arızalar)
+          if (daikin::TESISAT_DP_VAR) {
+            float p = id(basinc).state, q = id(debi).state, t = id(sicaklik).state, tot = id(toplam_su).state;
+            if (std::isnan(p)) tuyalink::degerler.erase("basinc"); else tuyalink::sayi("basinc", p * 100, 0, 1200);
+            if (std::isnan(q)) tuyalink::degerler.erase("debi"); else tuyalink::sayi("debi", q * 100, 0, 4500);
+            if (std::isnan(t)) tuyalink::degerler.erase("sicaklik"); else tuyalink::sayi("sicaklik", t * 10, -100, 1200);
+            if (std::isnan(tot)) tuyalink::degerler.erase("toplam_su"); else tuyalink::sayi("toplam_su", tot * 10, 0, 999999);
+            tuyalink::mantik("basinc_arizasi", std::isnan(id(basinc_ham).state));
+            tuyalink::mantik("sicaklik_arizasi", std::isnan(t));
+          }
+          tuyalink::gonder();
+          if (!wifi::global_wifi_component->is_connected()) tuyalink::son_bagli_ms = millis();
+          if (tuyalink::uzun_kopuk()) { ESP_LOGW("tuyalink", "6 saat Tuya yok, yeniden baslatiliyor"); App.safe_reboot(); }
+  # Isı pompası sorgu döngüsü (bloklamaz)
+  - interval: 20ms
+    then:
+      - lambda: |-
+          auto *u = id(daikin_uart);
+          uint8_t b;
+          while (u->available() && u->read_byte(&b)) daikin::inst().feed(b);
+          uint8_t cmd[4];
+          if (daikin::inst().tick(millis(), cmd)) u->write_array(cmd, 4);
+  - interval: 2s
+    then:
+      - lambda: |-
+          std::string neden = "Normal";
+          float v = ph::deger((int) id(basinc_pini).state);
+          if (!isnan(v) && v > 2.8f) {
+            if (++id(asiri_sayac) >= 3)
+              neden = "Basınç girişinde 2,8 V üstü: R1-R2 bölücü takılı mı? Sensörün sarısı doğrudan ESP'ye girmemeli";
+          } else {
+            id(asiri_sayac) = 0;
+          }
+          if (!isnan(id(debi).state) && id(debi).state > 45.0f)
+            neden = "Akış sinyali mantık dışı (çok fazla darbe): sarı kabloyu kontrol et";
+          if (id(koruma_durumu).state != neden) {
+            if (neden != "Normal") ESP_LOGE("koruma", "%s", neden.c_str());
+            id(koruma_durumu).publish_state(neden);
+          }
+  - interval: 3s
+    then:
+      - lambda: |-
+          id(pin_haritasi).publish_state(ph::harita());
+          char b[80];
+          snprintf(b, sizeof(b), "Sıcaklık: GPIO%d · Basınç: GPIO%d · Akış: GPIO4", (int) id(sicaklik_pini).state, (int) id(basinc_pini).state);
+          if (id(baglantilar).state != b) id(baglantilar).publish_state(b);
+  - interval: 5s
+    then:
+      - lambda: |-
+          float t = id(cip_sicaklik).state;
+          if (!isnan(t) && t > 85.0f) {
+            if (++id(sicak_sayac) >= 6) {
+              ESP_LOGE("koruma", "CIP %.1f C - 30 dk DERIN UYKU (sigorta)", t);
+              id(koruma_durumu).publish_state("Çip aşırı ısındı: 30 dk derin uyku");
+              id(uyku).set_sleep_duration(30 * 60 * 1000);
+              id(uyku).begin_sleep(true);
+            }
+          } else {
+            id(sicak_sayac) = 0;
+          }
+
+text_sensor:
+  - platform: template
+    name: "Paket1"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: 5s
+    lambda: "return daikin::paket(0);"
+  - platform: template
+    name: "Paket2"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: 5s
+    lambda: "return daikin::paket(1);"
+  - platform: template
+    name: "Paket3"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: 5s
+    lambda: "return daikin::paket(2);"
+  - platform: template
+    name: "Paket4"
+    entity_category: diagnostic
+    disabled_by_default: true
+    update_interval: 5s
+    lambda: "return daikin::paket(3);"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Çalışma Modu"
+    update_interval: 5s
+    lambda: "if (!daikin::fresh() || daikin::inst().mode.empty()) return {}; return daikin::inst().mode;"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Hata Durumu"
+    update_interval: 5s
+    lambda: "if (!daikin::fresh() || daikin::inst().error.empty()) return {}; return daikin::inst().error;"
+  - platform: template
+    name: "Bağlantılar"
+    id: baglantilar
+    icon: mdi:connection
+  - platform: template
+    name: "Pin haritası"
+    id: pin_haritasi
+    icon: mdi:map-marker-path
+    entity_category: diagnostic
+  - platform: template
+    name: "Koruma durumu"
+    id: koruma_durumu
+    icon: mdi:shield-alert
+  # Sayfa için tek paket: basınç, akış, sıcaklık, koruma, bağlantı (sekme ile ayrılmış). Sayfa yalnız bunu çeker.
+  - platform: template
+    name: "Ozet"
+    id: ozet
+    entity_category: diagnostic
+    update_interval: 2s
+    lambda: |-
+      char b[400];
+      snprintf(b, sizeof(b), "%.2f	%.2f	%.1f	%s	%s", id(basinc).state, id(debi).state, id(sicaklik).state,
+               id(koruma_durumu).state.c_str(), id(baglantilar).state.c_str());
+      return std::string(b) + "	" + (daikin::fresh() ? "1" : "0");   // son alan: ısı pompası bağlı mı
+
+# ---------- Ayarlar (HA'dan değişir, elektrik kesilince korunur) ----------
+number:
+  - platform: template
+    name: "Sıcaklık pini (GPIO)"
+    id: sicaklik_pini
+    entity_category: config
+    min_value: 1
+    max_value: 10
+    step: 1
+    initial_value: 6
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Basınç pini (GPIO)"
+    id: basinc_pini
+    entity_category: config
+    min_value: 1
+    max_value: 10
+    step: 1
+    initial_value: 5
+    optimistic: true
+    restore_value: false   # her açılışta 5 (eski kayıtlı 2 değeri geri gelmesin)
+  - platform: template
+    name: "Akış katsayısı K (YF-B6 için 6,6)"
+    id: k_akis
+    icon: mdi:tune
+    entity_category: config
+    min_value: 1
+    max_value: 20
+    step: 0.1
+    initial_value: 6.6   # YF-B6: F(Hz) = 6,6 x Q(L/dk)
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Basınç bölücü kazancı (direnç toleransı için ince ayar)"
+    id: basinc_kazanc
+    icon: mdi:tune
+    entity_category: config
+    min_value: 1.8
+    max_value: 2.2
+    step: 0.001
+    initial_value: 2.0   # 10k+10k bölücünün nominal değeri; direnç toleransı sapıyorsa buradan düzelt
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "Basınç sıfır düzeltmesi (bar)"
+    id: p_ofset
+    icon: mdi:tune
+    entity_category: config
+    min_value: -2
+    max_value: 2
+    step: 0.01
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "NTC Beta"
+    id: ntc_beta
+    icon: mdi:tune
+    entity_category: config
+    min_value: 2000
+    max_value: 5000
+    step: 1
+    initial_value: 3950
+    optimistic: true
+    restore_value: true
+  - platform: template
+    name: "NTC 25°C direnci (kΩ)"
+    id: ntc_r25
+    icon: mdi:tune
+    entity_category: config
+    min_value: 1
+    max_value: 200
+    step: 0.1
+    initial_value: 10
+    optimistic: true
+    restore_value: true
+
+button:
+  - platform: template
+    name: "Basıncı şimdi 0 kabul et (hat boşken)"
+    icon: mdi:gauge-empty
+    entity_category: config
+    on_press:
+      - lambda: |-
+          float ham = id(basinc_ham).state;
+          if (isnan(ham)) return;
+          auto c = id(p_ofset).make_call();
+          c.set_value(-ham);
+          c.perform();
+  - platform: template
+    name: "Sıcaklık pinini bul (probu 20 sn avucunda tut)"
+    icon: mdi:magnify
+    entity_category: config
+    on_press:
+      - lambda: ph::ogren_basla();
+      - delay: 22s
+      - lambda: |-
+          int p = ph::ogren_bitir((int) id(basinc_pini).state);
+          if (p > 0) {
+            auto c = id(sicaklik_pini).make_call();
+            c.set_value(p);
+            c.perform();
+            ESP_LOGI("pinharita", "Sicaklik pini bulundu: GPIO%d", p);
+          } else {
+            ESP_LOGW("pinharita", "Hicbir pin oynamadi: prob bagli degil ya da isinmadi");
+          }
+  - platform: restart
+    name: "Yeniden başlat"
+
+sensor:
+  - {platform: template, device_id: isi_pompasi, name: "Dış Hava Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S01);"}
+  - {platform: template, device_id: isi_pompasi, name: "Dış Eşanjör Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S31);"}
+  - {platform: template, device_id: isi_pompasi, name: "Kompresör Basma Borusu", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, entity_category: diagnostic, lambda: "return daikin::val(daikin::S24);"}
+  - {platform: template, device_id: isi_pompasi, name: "Boyler Tank Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S02);"}
+  - {platform: template, device_id: isi_pompasi, name: "Çıkış Suyu Sıcaklığı (Yedek Isıtıcı Sonrası)", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S03);"}
+  - {platform: template, device_id: isi_pompasi, name: "Çıkış Suyu Sıcaklığı (Eşanjör Sonrası)", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S04);"}
+  - {platform: template, device_id: isi_pompasi, name: "Likit Hattı Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, entity_category: diagnostic, lambda: "return daikin::val(daikin::S05);"}
+  - {platform: template, device_id: isi_pompasi, name: "Giriş Suyu Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S06);"}
+  - {platform: template, device_id: isi_pompasi, name: "İç Ortam Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S57);"}
+  - {platform: template, device_id: isi_pompasi, name: "Boyler Hedef Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S09);"}
+  - {platform: template, device_id: isi_pompasi, name: "Su Çıkış Hedef Sıcaklığı", unit_of_measurement: "°C", device_class: temperature, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S10);"}
+  - {platform: template, device_id: isi_pompasi, name: "Su Akış Hızı", unit_of_measurement: "L/min", state_class: measurement, accuracy_decimals: 1, update_interval: 5s, icon: "mdi:water-pump", lambda: "return daikin::val(daikin::S07);"}
+  - {platform: template, device_id: isi_pompasi, name: "Su Basıncı", unit_of_measurement: "bar", device_class: pressure, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S08);"}
+  - {platform: template, device_id: isi_pompasi, name: "Kompresör Frekansı", unit_of_measurement: "rps", state_class: measurement, accuracy_decimals: 0, update_interval: 5s, icon: "mdi:engine", lambda: "return daikin::val(daikin::S35);"}
+  - {platform: template, device_id: isi_pompasi, name: "İnverter Primer Akım", unit_of_measurement: "A", device_class: current, state_class: measurement, accuracy_decimals: 1, update_interval: 5s, lambda: "return daikin::val(daikin::S27);"}
+  - {platform: template, device_id: isi_pompasi, name: "N Fazı Voltajı", unit_of_measurement: "V", device_class: voltage, state_class: measurement, accuracy_decimals: 0, update_interval: 5s, entity_category: diagnostic, lambda: "return daikin::val(daikin::S29);"}
+  - {platform: template, device_id: isi_pompasi, name: "Şebekeden Çekilen Güç", unit_of_measurement: "W", device_class: power, state_class: measurement, accuracy_decimals: 0, update_interval: 5s, lambda: "return daikin::fresh() ? daikin::inst().power_w : NAN;"}
+  - {platform: template, device_id: isi_pompasi, name: "Su Pompası Sinyali", state_class: measurement, accuracy_decimals: 0, update_interval: 5s, entity_category: diagnostic, lambda: "return daikin::val(daikin::S17);"}
+  - {platform: template, device_id: isi_pompasi, name: "Dış Fan 1 Hızı", unit_of_measurement: "rpm", state_class: measurement, accuracy_decimals: 0, update_interval: 5s, entity_category: diagnostic, lambda: "return daikin::val(daikin::S16);"}
+  - {platform: template, device_id: isi_pompasi, name: "Genleşme Valfi (EEV)", unit_of_measurement: "pls", state_class: measurement, accuracy_decimals: 0, update_interval: 5s, entity_category: diagnostic, lambda: "return daikin::val(daikin::S36);"}
+  - {platform: template, device_id: isi_pompasi, name: "Başarılı Okuma Sayısı", state_class: total_increasing, accuracy_decimals: 0, update_interval: 10s, entity_category: diagnostic, lambda: "return (float) daikin::inst().frames_ok;"}
+  # ----- Ham ADC girişleri: ADC1'in 8 pini hep okunur (pin haritası); rol hangi pine bağlıysa ayardan seçilir -----
+  - platform: adc
+    pin: GPIO1
+    id: adc_p1
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(1, x);
+  - platform: adc
+    pin: GPIO2
+    id: adc_p2
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(2, x);
+  - platform: adc
+    pin: GPIO5
+    id: adc_p5
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(5, x);
+  - platform: adc
+    pin: GPIO6
+    id: adc_p6
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(6, x);
+  - platform: adc
+    pin: GPIO7
+    id: adc_p7
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(7, x);
+  - platform: adc
+    pin: GPIO8
+    id: adc_p8
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(8, x);
+  - platform: adc
+    pin: GPIO9
+    id: adc_p9
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(9, x);
+  - platform: adc
+    pin: GPIO10
+    id: adc_p10
+    internal: true
+    attenuation: 12db
+    update_interval: 2s
+    samples: 16
+    on_value:
+      then:
+        - lambda: ph::ekle(10, x);
+
+  # ----- Basınç: sensör 0,5 V = 0 bar, 4,5 V = 12 bar (5,0 V beslemede); bölücü 1/2 -----
+  - platform: template
+    id: basinc_ham
+    internal: true
+    update_interval: 1s
+    lambda: |-
+      float v = ph::deger((int) id(basinc_pini).state);
+      if (isnan(v)) return NAN;
+      float oran = (v * id(basinc_kazanc).state) / 5.0f;   // bölücüyü geri al (kazanç ayarı, nominal 2,0), 5 V'a oranla
+      if (oran < 0.05f) return NAN;              // kablo kopuk / sensör yok
+      return (oran - 0.1f) / 0.8f * 12.0f;
+  - platform: template
+    name: "Su basıncı"
+    id: basinc
+    unit_of_measurement: bar
+    device_class: pressure
+    state_class: measurement
+    accuracy_decimals: 2
+    update_interval: 2s
+    lambda: |-
+      float p = id(basinc_ham).state;
+      if (isnan(p)) return NAN;
+      return p + id(p_ofset).state;
+    filters:
+      - sliding_window_moving_average: {window_size: 3, send_every: 1}
+      - delta: 0.05        # 2026-12-16 Pi hafifletme: 0,05 bar alti degisim HA'ya gitmesin
+      - heartbeat: 30s
+
+  # ----- Sıcaklık: 3V3 - 10k - (GPIO6) - NTC - GND -----
+  - platform: template
+    name: "Su sıcaklığı"
+    id: sicaklik
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 2s
+    lambda: |-
+      float vt = ph::deger((int) id(sicaklik_pini).state);
+      const float vr = 3.3f;
+      if (isnan(vt)) return NAN;
+      if (vt > 2.9f || vt < 0.1f) return NAN;   // >2,9 V = prob kopuk (ADC 3,1 V'ta doyar), <0,1 V = kısa devre
+      float r = 10000.0f * vt / (vr - vt);
+      float r25 = id(ntc_r25).state * 1000.0f, b = id(ntc_beta).state;
+      float t = 1.0f / (1.0f / 298.15f + logf(r / r25) / b) - 273.15f;
+      if (isnan(t) || t < -10.0f || t > 120.0f) return NAN;   // mantık dışı = prob bağlı değil / pin boşta
+      return t;
+    filters:
+      - sliding_window_moving_average: {window_size: 5, send_every: 1}
+      - delta: 0.2         # 2026-12-16 Pi hafifletme: 0,2 C alti degisim HA'ya gitmesin
+      - heartbeat: 30s
+
+  # ----- Akış: YF-B6, GPIO4 -----
+  - platform: pulse_counter
+    pin:
+      number: GPIO4
+      mode:
+        input: true
+        pullup: true
+    name: "Su debisi"
+    id: debi
+    unit_of_measurement: "L/dk"
+    icon: mdi:water-pump
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 2s
+    internal_filter: 13us
+    count_mode:
+      rising_edge: DISABLE
+      falling_edge: INCREMENT
+    filters:
+      - lambda: return x / (id(k_akis).state * 60.0f);   # darbe/dk -> L/dk
+    total:
+      id: toplam_su
+      name: "Toplam geçen su"
+      unit_of_measurement: L
+      device_class: water
+      state_class: total_increasing
+      accuracy_decimals: 1
+      filters:
+        - lambda: return x / (id(k_akis).state * 60.0f);  # darbe -> litre
+
+  - platform: internal_temperature
+    name: "ESP32 çip sıcaklığı"
+    id: cip_sicaklik
+    entity_category: diagnostic
+    update_interval: 5s
+  - platform: wifi_signal
+    name: "Wi-Fi sinyali"
+    entity_category: diagnostic
+    update_interval: 60s
+  - platform: uptime
+    name: "Çalışma süresi"
+    entity_category: diagnostic
+
+binary_sensor:
+  - platform: template
+    device_id: isi_pompasi
+    name: "Isı Pompası Bağlantısı"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: "return daikin::fresh();"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Defrost (Buz Çözme)"
+    icon: mdi:snowflake-melt
+    lambda: "if (!daikin::fresh()) return {}; return daikin::inst().defrost;"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Yağ Dönüşü"
+    icon: mdi:oil
+    lambda: "if (!daikin::fresh()) return {}; return daikin::inst().oil;"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Yedek Isıtıcı Kademe 1"
+    lambda: "if (!daikin::fresh() || !daikin::inst().bit_ok[daikin::B_YEDEK1]) return {}; return daikin::inst().bit[daikin::B_YEDEK1];"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Yedek Isıtıcı Kademe 2"
+    lambda: "if (!daikin::fresh() || !daikin::inst().bit_ok[daikin::B_YEDEK2]) return {}; return daikin::inst().bit[daikin::B_YEDEK2];"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Hızlı Boyler Isıtma"
+    lambda: "if (!daikin::fresh() || !daikin::inst().bit_ok[daikin::B_HIZLI]) return {}; return daikin::inst().bit[daikin::B_HIZLI];"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Mekan Isıtma Çalışıyor"
+    lambda: "if (!daikin::fresh() || !daikin::inst().bit_ok[daikin::B_MEKAN]) return {}; return daikin::inst().bit[daikin::B_MEKAN];"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Su Pompası Çalışıyor"
+    lambda: "if (!daikin::fresh() || !daikin::inst().bit_ok[daikin::B_POMPA]) return {}; return daikin::inst().bit[daikin::B_POMPA];"
+  - platform: template
+    device_id: isi_pompasi
+    name: "Çevirici Vana Boylerde"
+    lambda: "if (!daikin::fresh() || !daikin::inst().bit_ok[daikin::B_VANA]) return {}; return daikin::inst().bit[daikin::B_VANA];"
+  - platform: template
+    name: "Basınç sensörü arızası"
+    device_class: problem
+    lambda: return isnan(id(basinc_ham).state);
+  - platform: template
+    name: "Sıcaklık probu arızası"
+    device_class: problem
+    lambda: return isnan(id(sicaklik).state);
+
+# ---------- 1,3" OLED ekran (SH1106, 128x64, I2C 0x3C) - 2026-12-15 Ev sahibi: GPIO14 = SDA, GPIO19 = SCL ----------
+# Bağlantı: VCC -> 3V3, GND -> GND, SDA -> GPIO14, SCL -> GPIO19. Ekran takılı değilse kart sorunsuz çalışır (yalnız ekran açılmaz).
+# 2026-12-16: SH1106 ile görüntü bozuktu -> SSD1306. Bu da bozuksa 'SH1106 128x64' dene.
+i2c:
+  sda: GPIO14
+  scl: GPIO19
+  frequency: 100kHz
+  scan: true
+
+font:
+  - file: "uret/font/DejaVuSans.ttf"
+    id: oled_yazi
+    size: 14
+    glyphs: " !%()+,-./0123456789:;<=>?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzçÇğĞıİöÖşŞüÜ°"
+
+display:
+  - platform: ssd1306_i2c
+    model: "SSD1306 128x64"
+    address: 0x3C
+    id: oled
+    update_interval: 1s
+    lambda: |-
+      auto sat = [&](int y, const char *ad, const char *deger) {
+        it.printf(0, y, id(oled_yazi), TextAlign::TOP_LEFT, "%s", ad);
+        it.printf(127, y, id(oled_yazi), TextAlign::TOP_RIGHT, "%s", deger);
+      };
+      char b[24];
+      float v = id(basinc).state;
+      if (isnan(v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), "%.2f bar", v);
+      sat(0, "Basınç", b);
+      v = id(debi).state;
+      if (isnan(v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), "%.1f L/dk", v);
+      sat(16, "Akış", b);
+      v = id(sicaklik).state;
+      if (isnan(v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), "%.1f °C", v);
+      sat(32, "Sıcaklık", b);
+      v = id(toplam_su).state;
+      if (isnan(v)) snprintf(b, sizeof(b), "--"); else snprintf(b, sizeof(b), "%.0f L", v);
+      sat(48, "Toplam su", b);
