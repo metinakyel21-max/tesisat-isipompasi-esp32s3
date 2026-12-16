@@ -104,5 +104,71 @@ switch:
   [`ev-otomasyon-home-assistant`](https://github.com/metinakyel21-max/ev-otomasyon-home-assistant) README'sine bakın.
 - Evde var/yok bilgisi (`person.ornek_kisi`) Home Assistant tarafında telefon uygulamasıyla çözülür; karta eklenmez.
 
+## Otomasyon örnekleri
+
+Örnekler genel olup varlık adları, eşikler ve süreler uydurmadır; kendi varlıklarınıza göre değiştirin. Eşik ve süreleri `input_number`
+yardımcılarında tutmanız önerilir (bkz. [`ev-otomasyon-home-assistant`](https://github.com/metinakyel21-max/ev-otomasyon-home-assistant) README'sindeki "Otomasyon örnekleri").
+
+**Isı pompası hata verirse bildir**
+```yaml
+automation:
+  - alias: "Örnek: ısı pompası hata bildirimi"
+    triggers:
+      - trigger: state
+        entity_id: sensor.ornek_isi_pompasi_hata_durumu
+        not_to: ["NORMAL", "unavailable", "unknown"]
+    actions:
+      - action: notify.ornek_telefon
+        data: { title: "Isı pompası", message: "Hata durumu: {{ trigger.to_state.state }}" }
+```
+
+**Veri akışı kesilirse bildir**
+```yaml
+automation:
+  - alias: "Örnek: ısı pompası verisi gelmiyor"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.ornek_isi_pompasi_baglantisi
+        to: "off"
+        for: { minutes: "{{ states('input_number.ornek_sure_dk') | int }}" }
+    actions:
+      - action: notify.ornek_telefon
+        data: { message: "Isı pompası okuyucusundan veri gelmiyor." }
+```
+
+**Hat sıcaklığına göre yardımcı pompa** (alt eşiğin altında kapat, üst eşiğin üstünde aç)
+```yaml
+automation:
+  - alias: "Örnek: yardımcı pompa sıcaklık kuralı"
+    triggers:
+      - trigger: state
+        entity_id: sensor.ornek_hat_sicakligi
+    conditions:
+      - condition: template
+        value_template: "{{ states('sensor.ornek_hat_sicakligi') not in ['unknown', 'unavailable'] }}"
+    actions:
+      - choose:
+          - conditions: "{{ states('sensor.ornek_hat_sicakligi') | float < states('input_number.ornek_esik_alt') | float }}"
+            sequence: [{ action: switch.turn_off, target: { entity_id: switch.ornek_yardimci_pompa } }]
+          - conditions: "{{ states('sensor.ornek_hat_sicakligi') | float > states('input_number.ornek_esik_ust') | float }}"
+            sequence: [{ action: switch.turn_on, target: { entity_id: switch.ornek_yardimci_pompa } }]
+```
+
+**Tesisat basıncı düşerse bildir**
+```yaml
+automation:
+  - alias: "Örnek: tesisat basıncı düşük"
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.ornek_tesisat_basinci
+        below: input_number.ornek_esik_alt
+        for: { minutes: "{{ states('input_number.ornek_sure_dk') | int }}" }
+    actions:
+      - action: notify.ornek_telefon
+        data: { message: "Tesisat basıncı düşük." }
+```
+
+Güvenlik ile ilgili (kapı, kilit, kamera, alarm) genel örnek otomasyonlar için HA deposunun README'sine bakın.
+
 ## Lisans
 MIT, bkz. `LICENSE` ve `THIRD_PARTY_NOTICES.md`.
